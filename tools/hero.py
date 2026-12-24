@@ -14,12 +14,13 @@ from fontTools.pens.transformPen import TransformPen
 from fontTools.pens.recordingPen import DecomposingRecordingPen
 from fontTools.pens.basePen import BasePen
 
-W, H = 1200, 540            # px; 10 px = 1 mm
+W, H = 1200, 600            # px; 10 px = 1 mm
 MM = 0.1
 AMPS = 10.0
 RHO, T = 1.724e-8, 35e-6    # ohm m at 20 C, 1 oz copper
 RS = RHO / T
-TRACE = 24
+TRACE, PITCH = 8, 15       # each link is a bus of three traces
+BAND = 2*PITCH+TRACE
 CAP = 162
 X0, X1 = 118, 1128
 
@@ -75,19 +76,22 @@ def layout(font):
     return glyphs, svg
 
 def links(glyphs):
-    """Bridge neighbouring letters with a trace where the gap is shortest, alternating high/low."""
+    """Bridge neighbouring letters with three traces where the gap is shortest, alternating high/low."""
     out = []
     for r in (0, 6):
         for i in range(5):
             (a, top), (b, _) = glyphs[r+i], glyphs[r+i+1]; best = None
-            for y in range(top+4, top+CAP-TRACE-3, 2):
-                ra = np.array([np.max(np.nonzero(a[j])[0], initial=-1) for j in range(y, y+TRACE)])
-                lb = np.array([np.min(np.nonzero(b[j])[0], initial=9999) for j in range(y, y+TRACE)])
+            for y in range(top+6, top+CAP-BAND-5, 2):
+                ra = np.array([np.max(np.nonzero(a[j])[0], initial=-1) for j in range(y, y+BAND)])
+                lb = np.array([np.min(np.nonzero(b[j])[0], initial=9999) for j in range(y, y+BAND)])
                 x0, x1 = ra.min()-3, lb.max()+3
                 low = (y-top)/CAP
                 cost = (x1-x0) + 34*((1-low) if i % 2 == 0 else low)
-                if best is None or cost < best[0]: best = (cost, x0, y, x1-x0, TRACE)
-            out.append(tuple(int(v) for v in best[1:]))
+                if best is None or cost < best[0]: best = (cost, y, ra, lb)
+            _, y, ra, lb = best
+            for t in range(3):
+                o = t*PITCH; a0, b0 = int(ra[o:o+TRACE].min())-3, int(lb[o:o+TRACE].max())+3
+                out.append((a0, y+o, b0-a0, TRACE))
     return out
 
 def solve(mask, src, snk):
@@ -120,16 +124,16 @@ def main():
     glyphs, svg = layout(font)
     rects = links(glyphs)
     t1, t2 = 66, 66+CAP+62
-    yA, yB = t1+CAP//2-TRACE//2, t2+CAP//2-TRACE//2
+    yA, yB = t1+CAP//2-BAND//2, t2+CAP//2-BAND//2
     PX, R = 58, 25
-    rects += [(PX, yA, X0-PX+12, TRACE), (PX, yB, X0-PX+12, TRACE)]
+    rects += [(PX, y+t*PITCH, X0-PX+12, TRACE) for y in (yA, yB) for t in range(3)]
     lx = np.nonzero(glyphs[11][0][t2+4])[0]
-    rects.append((int(lx.mean())-TRACE//2, t1+CAP-4, TRACE, 70))      # row 1 -> row 2
+    rects += [(int(lx.mean())-BAND//2+t*PITCH, t1+CAP-4, TRACE, 70) for t in range(3)]      # row 1 -> row 2
     mask = np.zeros((H, W), bool)
     for g_, _ in glyphs: mask |= g_
     for x, y, w, h in rects: mask[y:y+h, x:x+w] = True
     yy, xx = np.mgrid[:H, :W]
-    c1, c2 = (PX, yA+TRACE//2), (PX, yB+TRACE//2)
+    c1, c2 = (PX, yA+BAND//2), (PX, yB+BAND//2)
     d1, d2 = ((xx-c[0])**2+(yy-c[1])**2 for c in (c1, c2))
     mask |= (d1 <= R*R) | (d2 <= R*R)
     V, g = solve(mask, d1 <= 16*16, d2 <= 16*16)
@@ -156,29 +160,30 @@ def main():
 
     # streamlines of J = -sigma grad V, seeded evenly across the first trace
     Gy, Gx = np.gradient(Ve); Gx, Gy = np.nan_to_num(Gx), np.nan_to_num(Gy); lines = []
-    for f in np.linspace(.16, .84, 7):
-        p = np.array([yA+f*TRACE, 88.]); tr = [p[::-1].copy()]
+    for y0 in [yA+t*PITCH+o for t in range(3) for o in (3., 5.)]:
+        p = np.array([y0, 92.]); tr = [p[::-1].copy()]
         def step(q):
             v = np.array([map_coordinates(G, q[:, None], order=1)[0] for G in (Gy, Gx)]); return v/(np.hypot(*v)+1e-30)
         for _ in range(12000):
             k = step(p); p = p+1.0*step(p+.5*k); tr.append(p[::-1].copy())
             if np.hypot(p[1]-c2[0], p[0]-c2[1]) < 20: break
-        else: print('streamline did not reach J2', f); continue
+        else: print('streamline did not reach J2', y0); continue
         lines.append(rdp(np.array(tr)+.5, .25))
     print(len(lines), 'streamlines')
     flow = ''.join(f'<path style="--d:{-((j*37)%90)/10:.1f}s" d="M{"L".join(f"{x:.1f} {y:.1f}" for x, y in l)}"/>' for j, l in enumerate(lines))
 
     clip = ''.join(f'<path d="{d}"/>' for d in svg)+''.join(f'<path d="M{x} {y}v{h}h{w}v{-h}z"/>' for x, y, w, h in rects)
     clip += ''.join(f'<path d="M{c[0]+R} {c[1]}a{R} {R} 0 1 0 {-2*R} 0a{R} {R} 0 1 0 {2*R} 0z"/>' for c in (c1, c2))
-    bx, bw, by = X1-330, 330, 494
+    bw, by = 370, 556; bx = X1-bw
     bar = ''.join(f'<rect x="{bx+bw*i/N:.1f}" y="{by}" width="{bw/N+.6:.1f}" height="10" fill="{matplotlib.colors.to_hex(cm(.07+.86*(i+.5)/N))}"/>' for i in range(N))
-    t = lambda s_, x, y, z, a='start': f'<path d="{small.text(s_, x, y, z, a)}"/>'
-    labels = t('Voltage drop, 10 A through 1 oz copper', 40, by+11, 19)
-    labels += t('0', bx-10, by+11, 19, 'end')+t(f'{mv:.0f} mV', X1+8, by-9, 19, 'end')
-    labels += t('J1', PX, c1[1]-R-12, 19, 'middle')+t('J2', PX, c2[1]+R+25, 19, 'middle')
+    t = lambda s_, x, y, z, a='start', o=1: f'<path opacity="{o}" d="{small.text(s_, x, y, z, a)}"/>'
+    labels = t('Hardware engineer', 40, 534, 34)
+    labels += t('PCB design, embedded firmware, signal and power integrity', 40, 567, 21, o=.8)
+    labels += t('0', bx, by-11, 18, o=.8)+t('10 A through 1 oz copper', bx+bw/2-16, by-11, 18, 'middle', .8)+t(f'{mv:.0f} mV', X1, by-11, 18, 'end', .8)
+    labels += t('J1', PX, c1[1]-R-12, 18, 'middle', .8)+t('J2', PX, c2[1]+R+25, 18, 'middle', .8)
     pads = ''.join(f'<circle cx="{c[0]}" cy="{c[1]}" r="16" fill="#E9C46A"/><circle cx="{c[0]}" cy="{c[1]}" r="8.5" fill="#04122B"/>' for c in (c1, c2))
     open(out, 'w').write(f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" role="img" aria-labelledby="t d">
-<title id="t">Daniel Ismail</title>
+<title id="t">Daniel Ismail, hardware engineer</title>
 <desc id="d">The name Daniel Ismail drawn as a copper pour and coloured by voltage drop as 10 A flows from J1 to J2. Total drop {mv:.0f} millivolts.</desc>
 <style>
 .b path{{animation:on .5s both;animation-delay:calc(var(--i)*40ms + .3s)}}
@@ -192,7 +197,7 @@ def main():
 <rect width="{W}" height="{H}" rx="14" fill="#04122B"/>
 <g mask="url(#c)"><rect width="{W}" height="{H}" fill="#7A4526"/><g class="b">{''.join(bands)}</g></g>
 <g class="f">{flow}</g>
-{pads}{bar}<g fill="#C9D6EA">{labels}</g>
+{pads}{bar}<g fill="#E6EEFA">{labels}</g>
 </svg>''')
 
 def rdp(p, eps):
@@ -207,4 +212,5 @@ def rdp(p, eps):
         if e[i] > eps: keep[a+1+i] = True; st += [(a, a+1+i), (a+1+i, b)]
     return p[keep]
 
-main()
+if __name__ == '__main__':
+    main()
